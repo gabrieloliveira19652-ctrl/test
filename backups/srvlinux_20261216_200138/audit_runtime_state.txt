@@ -1,0 +1,42 @@
+=== utc_time ===
+2026-12-16T20:01:38Z
+=== auditctl -s ===
+enabled 1
+failure 1
+pid 927
+rate_limit 0
+backlog_limit 8192
+lost 0
+backlog 0
+backlog_wait_time 60000
+backlog_wait_time_actual 0
+loginuid_immutable 0 unlocked
+=== auditctl -l ===
+-w /etc/passwd -p wa -k identity
+-w /etc/shadow -p wa -k identity
+-w /etc/group -p wa -k identity
+-w /etc/gshadow -p wa -k identity
+=== systemctl status auditd ===
+● auditd.service - Security Audit Logging Service
+     Loaded: loaded (/usr/lib/systemd/system/auditd.service; enabled; preset: enabled)
+     Active: active (running) since Wed 2026-12-16 10:47:16 -03; 6h ago
+ Invocation: 3328b673f5a64d3fa0e422288c75a96a
+       Docs: man:auditd(8)
+             https://github.com/linux-audit/audit-documentation
+   Main PID: 927 (auditd)
+      Tasks: 2 (limit: 1808)
+     Memory: 1M (peak: 2.1M, swap: 112K, swap peak: 132K)
+        CPU: 248ms
+     CGroup: /system.slice/auditd.service
+             └─927 /usr/sbin/auditd
+
+Dec 16 15:54:12 srvlinux systemd[1]: auditd.service: Sent signal SIGUSR1 to main process 927 (auditd) on client request.
+Dec 16 16:31:41 srvlinux systemd[1]: auditd.service: Sent signal SIGUSR1 to main process 927 (auditd) on client request.
+Dec 16 16:31:42 srvlinux systemd[1]: auditd.service: Sent signal SIGUSR1 to main process 927 (auditd) on client request.
+Dec 16 16:31:44 srvlinux systemd[1]: auditd.service: Sent signal SIGUSR1 to main process 927 (auditd) on client request.
+Dec 16 16:38:00 srvlinux systemd[1]: auditd.service: Sent signal SIGUSR1 to main process 927 (auditd) on client request.
+Dec 16 16:38:01 srvlinux systemd[1]: auditd.service: Sent signal SIGUSR1 to main process 927 (auditd) on client request.
+Dec 16 16:38:02 srvlinux systemd[1]: auditd.service: Sent signal SIGUSR1 to main process 927 (auditd) on client request.
+Dec 16 16:50:43 srvlinux systemd[1]: auditd.service: Sent signal SIGUSR1 to main process 927 (auditd) on client request.
+Dec 16 16:50:44 srvlinux systemd[1]: auditd.service: Sent signal SIGUSR1 to main process 927 (auditd) on client request.
+Dec 16 16:50:45 srvlinux systemd[1]: auditd.service: Sent signal SIGUSR1 to main process 927 (auditd) on client request.
