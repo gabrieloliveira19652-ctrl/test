@@ -1,0 +1,6 @@
+be8b8ca37297d5da6d10143e9d865491f92b1c95516e15241688dc794f24823e  ./audit/audit-config.tar.gz
+206511a09cf0e3b6ac32bedac64d7778278fb6c8df9c991f1e6ac5745185061a  ./audit_runtime_state.txt
+cac7e3f62043dc5420dcb9fb77e13ca1809791869ee3f1f03b9b6a88e1fc334b  ./collector/agent-linux-code.tar.gz
+4839102a366592edd0fb9c9f04655a8e5bfbed112fea56574707f753c94c0079  ./collector/state.tar.gz
+1dd96a96bb288ac37e6cabafd1925a0a0a5d23ea0555d2ce7907239aa8565e23  ./soc_horizonte_backup.db
+14a2afda0512196412c657406230253aac72a58cd7cc63369af2db6f366b4527  ./systemd/soc-units.tar.gz

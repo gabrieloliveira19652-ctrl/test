@@ -1,0 +1,702 @@
+import hashlib
+import json
+import os
+import secrets
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from typing import Any, Dict, Generator, List, Optional
+
+from fastapi import FastAPI, Header, HTTPException, Query, Request, status
+from fastapi.responses import HTMLResponse, RedirectResponse
+
+DB_PATH = os.getenv("SOC_DB_PATH", "/opt/projeto-horizonte/data/soc_horizonte.db")
+API_TOKEN = os.getenv("SOC_API_TOKEN", "")
+MAX_BODY_BYTES = 1_048_576  # 1 MiB
+TIPOS_VALIDOS = {"evento", "baseline", "collector_health"}
+
+if not API_TOKEN:
+    raise RuntimeError("SOC_API_TOKEN nao configurado no ambiente.")
+
+app = FastAPI(title="Projeto Horizonte - Mini-SOC API & Dashboard", version="1.2.0")
+
+
+@contextmanager
+def get_db() -> Generator[sqlite3.Connection, None, None]:
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA synchronous=FULL;")
+        conn.execute("PRAGMA busy_timeout=10000;")
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    with get_db() as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ingested_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                idempotency_key TEXT NOT NULL UNIQUE,
+                event_uid TEXT UNIQUE,
+                payload_sha256 TEXT NOT NULL,
+                tipo_coleta TEXT NOT NULL,
+                coletor TEXT NOT NULL,
+                origem_modo TEXT NOT NULL,
+                host TEXT NOT NULL,
+                timestamp_utc TEXT NOT NULL,
+                received_at_utc TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_ingested_modo_host
+            ON ingested_records (origem_modo, host, received_at_utc);
+            """
+        )
+
+
+@app.on_event("startup")
+def on_startup() -> None:
+    init_db()
+
+
+def verify_token(x_soc_token: Optional[str]) -> None:
+    if not x_soc_token or not secrets.compare_digest(x_soc_token, API_TOKEN):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token de autenticacao invalido ou ausente.",
+        )
+
+
+def validate_iso_timestamp(value: str) -> None:
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="timestamp_utc invalido; esperado formato ISO-8601.",
+        )
+
+
+def validate_payload(payload: Dict[str, Any]) -> None:
+    if payload.get("schema_version") != "1.0":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="schema_version invalido.",
+        )
+
+    tipo = payload.get("tipo_coleta")
+    if tipo not in TIPOS_VALIDOS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="tipo_coleta invalido.",
+        )
+
+    if payload.get("origem_modo") not in {"real", "simulado"}:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="origem_modo invalido.",
+        )
+
+    for campo in ("coletor", "host", "timestamp_utc"):
+        valor = payload.get(campo)
+        if not isinstance(valor, str) or not valor.strip():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Campo obrigatorio invalido: {campo}",
+            )
+
+    validate_iso_timestamp(payload["timestamp_utc"].strip())
+
+    if tipo == "evento":
+        if not isinstance(payload.get("event"), dict):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Objeto event invalido.",
+            )
+        if not isinstance(payload.get("source"), dict):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Objeto source invalido.",
+            )
+        event_uid = payload.get("event_uid")
+        if not isinstance(event_uid, str) or not event_uid.strip():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="event_uid obrigatorio para tipo_coleta='evento'.",
+            )
+    elif tipo == "baseline":
+        if not isinstance(payload.get("summary"), dict):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Objeto summary invalido.",
+            )
+        if not isinstance(payload.get("checks"), list):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Lista checks invalida.",
+            )
+    elif tipo == "collector_health":
+        if not isinstance(payload.get("event"), dict):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Objeto event invalido em collector_health.",
+            )
+        if not isinstance(payload.get("evidence"), dict):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Objeto evidence invalido em collector_health.",
+            )
+
+
+@app.get("/", include_in_schema=False)
+def root_redirect() -> RedirectResponse:
+    return RedirectResponse(url="/dashboard")
+
+
+@app.get("/health")
+def healthcheck() -> Dict[str, str]:
+    return {"status": "ok", "service": "projeto-horizonte-soc"}
+
+
+@app.post("/api/v1/ingest", status_code=status.HTTP_201_CREATED)
+async def ingest_payload(
+    request: Request,
+    x_soc_token: Optional[str] = Header(default=None, alias="X-SOC-Token"),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+) -> Dict[str, Any]:
+    verify_token(x_soc_token)
+
+    body_bytes = await request.body()
+    if len(body_bytes) > MAX_BODY_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Payload excede o limite maximo de 1 MiB.",
+        )
+
+    try:
+        payload = json.loads(body_bytes.decode("utf-8"))
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Corpo JSON invalido.",
+        )
+
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="O payload deve ser um objeto JSON.",
+        )
+
+    validate_payload(payload)
+
+    canonical_json = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    payload_sha256 = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+
+    raw_event_uid = payload.get("event_uid")
+    event_uid = str(raw_event_uid).strip() if raw_event_uid else None
+    delivery_uid = (idempotency_key or "").strip() or event_uid or payload_sha256
+
+    tipo_coleta = payload["tipo_coleta"].strip()
+    coletor = payload["coletor"].strip()
+    origem_modo = payload["origem_modo"].strip()
+    host = payload["host"].strip()
+    timestamp_utc = payload["timestamp_utc"].strip()
+    received_at = datetime.now(timezone.utc).isoformat()
+
+    try:
+        with get_db() as conn:
+            existing = conn.execute(
+                """
+                SELECT payload_sha256 FROM ingested_records
+                WHERE idempotency_key = ? OR (event_uid IS NOT NULL AND event_uid = ?)
+                LIMIT 1
+                """,
+                (delivery_uid, event_uid),
+            ).fetchone()
+
+            if existing is not None:
+                if secrets.compare_digest(existing["payload_sha256"], payload_sha256):
+                    return {
+                        "accepted": True,
+                        "duplicate": True,
+                        "delivery_uid": delivery_uid,
+                        "origem_modo": origem_modo,
+                        "tipo_coleta": tipo_coleta,
+                    }
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Conflito de idempotencia: chave ja registrada com conteudo diferente.",
+                )
+
+            conn.execute(
+                """
+                INSERT INTO ingested_records (
+                    idempotency_key, event_uid, payload_sha256, tipo_coleta,
+                    coletor, origem_modo, host, timestamp_utc, received_at_utc, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    delivery_uid,
+                    event_uid,
+                    payload_sha256,
+                    tipo_coleta,
+                    coletor,
+                    origem_modo,
+                    host,
+                    timestamp_utc,
+                    received_at,
+                    canonical_json,
+                ),
+            )
+    except HTTPException:
+        raise
+    except sqlite3.Error as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Erro ao persistir registro: {exc.__class__.__name__}",
+        )
+
+    return {
+        "accepted": True,
+        "duplicate": False,
+        "delivery_uid": delivery_uid,
+        "origem_modo": origem_modo,
+        "tipo_coleta": tipo_coleta,
+    }
+
+
+@app.get("/api/v1/stats")
+def get_stats(
+    origem_modo: Optional[str] = Query(default=None, pattern="^(real|simulado)$"),
+    x_soc_token: Optional[str] = Header(default=None, alias="X-SOC-Token"),
+) -> Dict[str, Any]:
+    verify_token(x_soc_token)
+
+    where_clause = ""
+    params: List[Any] = []
+    if origem_modo:
+        where_clause = "WHERE origem_modo = ?"
+        params.append(origem_modo)
+
+    with get_db() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT id, tipo_coleta, coletor, origem_modo, host, timestamp_utc, received_at_utc, payload_json
+            FROM ingested_records
+            {where_clause}
+            ORDER BY id DESC
+            """,
+            params,
+        ).fetchall()
+
+    total_registros = len(rows)
+    total_eventos = 0
+    auth_failures = 0
+    priv_changes = 0
+    high_severity = 0
+    hosts_seen: Dict[str, int] = {}
+    latest_baseline: Optional[Dict[str, Any]] = None
+
+    for r in rows:
+        host = r["host"]
+        hosts_seen[host] = hosts_seen.get(host, 0) + 1
+        data = json.loads(r["payload_json"])
+        tipo = r["tipo_coleta"]
+
+        if tipo == "baseline" and latest_baseline is None:
+            latest_baseline = {
+                "host": host,
+                "timestamp_utc": r["timestamp_utc"],
+                "summary": data.get("summary") or data.get("resumo") or {},
+                "checks": data.get("checks") or data.get("itens") or data.get("verificacoes") or [],
+            }
+
+        if tipo in {"evento", "collector_health"}:
+            total_eventos += 1
+            ev = data.get("event", {})
+            code = str(ev.get("code") or ev.get("event_id") or "")
+            cat = str(ev.get("category") or "").lower()
+            sev = str(ev.get("severity") or "").lower()
+
+            if sev in {"high", "critical", "error"}:
+                high_severity += 1
+            if code in {"4625", "LINUX_SSH_AUTH_FAIL"} or "failure" in cat:
+                auth_failures += 1
+            if code in {"4728", "4732", "4756", "4720", "LINUX_SUDO_EXEC", "LINUX_SUDO_FAIL", "LINUX_USERADD", "LINUX_USERMOD"} or "privilege" in cat:
+                priv_changes += 1
+
+    return {
+        "filtro_origem_modo": origem_modo or "todos",
+        "total_registros": total_registros,
+        "total_eventos": total_eventos,
+        "auth_failures": auth_failures,
+        "priv_changes": priv_changes,
+        "high_severity": high_severity,
+        "hosts": hosts_seen,
+        "latest_baseline": latest_baseline,
+    }
+
+
+def extract_field(obj: Any, keys: List[str]) -> str:
+    if not isinstance(obj, dict):
+        return ""
+    for k in keys:
+        val = obj.get(k)
+        if isinstance(val, str) and val.strip() and val.strip() != "-":
+            return val.strip()
+        if isinstance(val, dict):
+            sub = val.get("name") or val.get("user") or val.get("ip") or val.get("address")
+            if isinstance(sub, str) and sub.strip() and sub.strip() != "-":
+                return sub.strip()
+    for v in obj.values():
+        if isinstance(v, dict):
+            found = extract_field(v, keys)
+            if found:
+                return found
+    return ""
+
+
+@app.get("/api/v1/records")
+def list_records(
+    origem_modo: Optional[str] = Query(default=None, pattern="^(real|simulado)$"),
+    tipo_coleta: Optional[str] = Query(default=None),
+    host: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=500),
+    x_soc_token: Optional[str] = Header(default=None, alias="X-SOC-Token"),
+) -> Dict[str, Any]:
+    verify_token(x_soc_token)
+
+    clauses: List[str] = []
+    params: List[Any] = []
+    if origem_modo:
+        clauses.append("origem_modo = ?")
+        params.append(origem_modo)
+    if tipo_coleta:
+        clauses.append("tipo_coleta = ?")
+        params.append(tipo_coleta)
+    if host:
+        clauses.append("host LIKE ?")
+        params.append(f"{host}%")
+
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(limit)
+
+    with get_db() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT id, event_uid, payload_sha256, tipo_coleta, coletor,
+                   origem_modo, host, timestamp_utc, received_at_utc, payload_json
+            FROM ingested_records
+            {where_sql}
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+
+    items: List[Dict[str, Any]] = []
+    for r in rows:
+        payload_obj = json.loads(r["payload_json"])
+        ev = payload_obj.get("event", {})
+        items.append(
+            {
+                "id": r["id"],
+                "event_uid": r["event_uid"],
+                "payload_sha256": r["payload_sha256"],
+                "tipo_coleta": r["tipo_coleta"],
+                "coletor": r["coletor"],
+                "origem_modo": r["origem_modo"],
+                "host": r["host"],
+                "timestamp_utc": r["timestamp_utc"],
+                "received_at_utc": r["received_at_utc"],
+                "code": ev.get("code") or ev.get("event_id") or ev.get("codigo") or r["tipo_coleta"],
+                "severity": ev.get("severity") or ev.get("severidade") or ("info" if r["tipo_coleta"] == "baseline" else "medium"),
+                "actor": (
+                    extract_field(payload_obj, [
+                        "actor", "target_user", "target_username", "subject_user",
+                        "subject_username", "usuario_alvo", "usuario", "ator",
+                        "conta", "account_name", "TargetUserName", "SubjectUserName"
+                    ]) or "-"
+                ),
+                "source_ip": (
+                    extract_field(payload_obj, [
+                        "source_ip", "ip_origem", "ip", "endereco_ip",
+                        "ip_address", "client_ip", "workstation", "IpAddress", "WorkstationName"
+                    ]) or "-"
+                ),
+                "message": (
+                    ev.get("message") or ev.get("mensagem") or ev.get("descricao")
+                    or ev.get("summary") or payload_obj.get("message")
+                    or json.dumps(payload_obj.get("summary") or payload_obj.get("resumo") or ev, ensure_ascii=False)
+                ),
+                "payload": payload_obj,
+            }
+        )
+
+    return {"count": len(items), "items": items}
+
+
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Projeto Horizonte — Mini-SOC</title>
+  <style>
+    :root {
+      --bg: #0b1120; --panel: #111827; --border: #1f2937; --text: #f3f4f6;
+      --muted: #9ca3af; --accent: #38bdf8; --ok: #22c55e; --warn: #f59e0b; --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; padding: 16px 24px; background: var(--panel); border-bottom: 1px solid var(--border); gap: 12px; }
+    h1 { margin: 0; font-size: 1.2rem; display: flex; align-items: center; gap: 10px; }
+    .badge { font-size: 0.72rem; padding: 3px 8px; border-radius: 999px; font-weight: 600; text-transform: uppercase; }
+    .badge-real { background: rgba(34,197,94,0.15); color: var(--ok); border: 1px solid rgba(34,197,94,0.4); }
+    .badge-sim { background: rgba(245,158,11,0.15); color: var(--warn); border: 1px solid rgba(245,158,11,0.4); }
+    .badge-high { background: rgba(239,68,68,0.15); color: var(--danger); border: 1px solid rgba(239,68,68,0.4); }
+    .badge-info { background: rgba(56,189,248,0.15); color: var(--accent); border: 1px solid rgba(56,189,248,0.4); }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    input, select, button { background: #0f172a; color: var(--text); border: 1px solid var(--border); padding: 8px 12px; border-radius: 6px; font-size: 0.85rem; }
+    button { cursor: pointer; background: #1e293b; font-weight: 600; }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: #0284c7; border-color: #0284c7; color: #fff; }
+    main { max-width: 1360px; margin: 0 auto; padding: 20px 24px; }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-bottom: 20px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+    .card .label { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    .card .value { font-size: 1.8rem; font-weight: 700; margin-top: 6px; }
+    .grid-2 { display: grid; grid-template-columns: 1fr; gap: 16px; margin-bottom: 20px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; background: #0f172a; }
+    tr:hover td { background: rgba(255,255,255,0.02); }
+    pre { margin: 0; white-space: pre-wrap; word-break: break-all; font-size: 0.78rem; color: #cbd5e1; background: #090d16; padding: 10px; border-radius: 6px; }
+    .error-banner { background: rgba(239,68,68,0.15); border: 1px solid var(--danger); color: #fecaca; padding: 10px 14px; border-radius: 8px; margin-bottom: 16px; display: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Projeto Horizonte <span class="badge badge-info">Mini-SOC</span></h1>
+    <div class="controls">
+      <input id="tokenInput" type="password" placeholder="Cole o SOC_API_TOKEN..." size="28" />
+      <select id="modoFilter">
+        <option value="real" selected>Origem: Real (Producao)</option>
+        <option value="simulado">Origem: Simulado (Replay)</option>
+        <option value="">Origem: Todos</option>
+      </select>
+      <select id="hostFilter">
+        <option value="">Host: Todos</option>
+        <option value="DC01">DC01 (Windows AD)</option>
+        <option value="srvlinux">srvlinux (Ubuntu)</option>
+      </select>
+      <button class="primary" onclick="saveAndLoad()">Conectar / Atualizar</button>
+      <button onclick="exportJson()">Exportar JSON</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="errBox" class="error-banner"></div>
+
+    <section class="kpis">
+      <div class="card"><div class="label">Registros no Escopo</div><div class="value" id="kpiTotal">-</div></div>
+      <div class="card"><div class="label">Falhas de Autenticacao</div><div class="value" id="kpiAuth" style="color:var(--danger)">-</div></div>
+      <div class="card"><div class="label">Privilegios / Grupos</div><div class="value" id="kpiPriv" style="color:var(--warn)">-</div></div>
+      <div class="card"><div class="label">Severidade Alta</div><div class="value" id="kpiHigh">-</div></div>
+    </section>
+
+    <section class="card" style="margin-bottom:20px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <strong>Baseline de Conformidade Active Directory (DC01)</strong>
+        <span id="baselineMeta" style="color:var(--muted);font-size:0.8rem;">Sem baseline no filtro atual</span>
+      </div>
+      <div id="baselineBox" style="color:var(--muted);font-size:0.85rem;">Autentique com o token para carregar os controles de auditoria.</div>
+    </section>
+
+    <section class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+        <strong>Linha do Tempo de Eventos e Coletas</strong>
+        <span id="lastUpdate" style="color:var(--muted);font-size:0.8rem;"></span>
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Timestamp (UTC)</th>
+              <th>Origem</th>
+              <th>Host / Coletor</th>
+              <th>Codigo / Tipo</th>
+              <th>Ator / IP</th>
+              <th>Detalhe</th>
+            </tr>
+          </thead>
+          <tbody id="recordsBody">
+            <tr><td colspan="7" style="color:var(--muted);">Aguardando autenticacao...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let lastItems = [];
+    const tokenEl = document.getElementById('tokenInput');
+    const saved = sessionStorage.getItem('soc_token');
+    if (saved) tokenEl.value = saved;
+
+    function showError(msg) {
+      const box = document.getElementById('errBox');
+      if (!msg) { box.style.display = 'none'; return; }
+      box.textContent = msg;
+      box.style.display = 'block';
+    }
+
+    function saveAndLoad() {
+      let t = tokenEl.value.trim();
+      if (!t) {
+        const digitado = window.prompt('Digite ou cole o SOC_API_TOKEN:');
+        if (digitado && digitado.trim()) {
+          t = digitado.trim();
+          tokenEl.value = t;
+        }
+      }
+      if (!t) { showError('Informe o SOC_API_TOKEN para consultar a API.'); return; }
+      sessionStorage.setItem('soc_token', t);
+      loadDashboard();
+    }
+
+    tokenEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') saveAndLoad();
+    });
+
+    async function loadDashboard() {
+      const token = sessionStorage.getItem('soc_token') || tokenEl.value.trim();
+      if (!token) return;
+      showError('');
+
+      const modo = document.getElementById('modoFilter').value;
+      const host = document.getElementById('hostFilter').value;
+      const qsStats = modo ? `?origem_modo=${encodeURIComponent(modo)}` : '';
+      const params = new URLSearchParams({ limit: '100' });
+      if (modo) params.set('origem_modo', modo);
+      if (host) params.set('host', host);
+
+      try {
+        const headers = { 'X-SOC-Token': token };
+        const [rStats, rRecs] = await Promise.all([
+          fetch(`/api/v1/stats${qsStats}`, { headers }),
+          fetch(`/api/v1/records?${params.toString()}`, { headers })
+        ]);
+
+        if (!rStats.ok || !rRecs.ok) {
+          throw new Error(`Falha HTTP (${rStats.status}/${rRecs.status}). Verifique o token.`);
+        }
+
+        const stats = await rStats.json();
+        const recs = await rRecs.json();
+        lastItems = recs.items || [];
+
+        document.getElementById('kpiTotal').textContent = stats.total_registros;
+        document.getElementById('kpiAuth').textContent = stats.auth_failures;
+        document.getElementById('kpiPriv').textContent = stats.priv_changes;
+        document.getElementById('kpiHigh').textContent = stats.high_severity;
+
+        renderBaseline(stats.latest_baseline);
+        renderTable(lastItems);
+        document.getElementById('lastUpdate').textContent = 'Atualizado: ' + new Date().toLocaleTimeString();
+      } catch (err) {
+        showError(err.message);
+      }
+    }
+
+    function renderBaseline(bl) {
+      const meta = document.getElementById('baselineMeta');
+      const box = document.getElementById('baselineBox');
+      if (!bl) {
+        meta.textContent = 'Nenhuma baseline disponivel neste filtro';
+        box.textContent = 'Altere o filtro para Real ou execute o coletor do DC01.';
+        return;
+      }
+      meta.textContent = `${bl.host} | ${bl.timestamp_utc}`;
+      const rows = (bl.checks || []).map(c => {
+        const st = String(c.status || c.resultado || '').toLowerCase();
+        const cls = (st === 'ok' || st === 'conforme' || st === 'pass') ? 'badge-real' : 'badge-sim';
+        const cid = c.id || c.check_id || c.codigo || '-';
+        const labels = {
+          'DC-SMB1-SERVER': 'Protocolo SMBv1 no Servidor',
+          'DC-FIREWALL-DOMAIN': 'Firewall Windows (Perfil Dominio)',
+          'DC-FIREWALL-PRIVATE': 'Firewall Windows (Perfil Privado)',
+          'DC-FIREWALL-PUBLIC': 'Firewall Windows (Perfil Publico)',
+          'AD-ENABLED-ACCOUNTS-INACTIVE': 'Contas Ativas Inativas no AD',
+          'AD-PASSWORD-NEVER-EXPIRES': 'Senhas Configuradas para Nao Expirar'
+        };
+        const cname = c.name || c.titulo || c.controle || c.item || c.descricao || labels[cid] || cid;
+        const cdet = c.detail || c.detalhe || c.evidencia || c.valor || c.observacao || JSON.stringify(c);
+        return `<tr><td>${cid}</td><td>${cname}</td><td><span class="badge ${cls}">${c.status || c.resultado || '-'}</span></td><td>${cdet}</td></tr>`;
+      }).join('');
+      box.innerHTML = `<table><thead><tr><th>Check</th><th>Controle</th><th>Status</th><th>Evidencia</th></tr></thead><tbody>${rows}</tbody></table>`;
+    }
+
+    function renderTable(items) {
+      const tbody = document.getElementById('recordsBody');
+      if (!items.length) {
+        tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted);">Nenhum registro encontrado para os filtros selecionados.</td></tr>';
+        return;
+      }
+      const openIds = new Set(
+        Array.from(document.querySelectorAll('details[data-rec-id][open]'))
+          .map(el => el.getAttribute('data-rec-id'))
+      );
+      tbody.innerHTML = items.map(it => {
+        const modoCls = it.origem_modo === 'real' ? 'badge-real' : 'badge-sim';
+        const sevCls = (it.severity === 'high' || it.severity === 'critical') ? 'badge-high' : 'badge-info';
+        return `<tr>
+          <td>#${it.id}</td>
+          <td>${it.timestamp_utc}</td>
+          <td><span class="badge ${modoCls}">${it.origem_modo}</span></td>
+          <td><strong>${it.host}</strong><br><span style="color:var(--muted);font-size:0.78rem;">${it.coletor}</span></td>
+          <td><span class="badge ${sevCls}">${it.code}</span></td>
+          <td>${it.actor}<br><span style="color:var(--muted);font-size:0.78rem;">${it.source_ip}</span></td>
+          <td><details data-rec-id="${it.id}" ${openIds.has(String(it.id)) ? 'open' : ''}><summary style="cursor:pointer;">${String(it.message).slice(0, 90)}</summary><pre>${JSON.stringify(it.payload, null, 2)}</pre></details></td>
+        </tr>`;
+      }).join('');
+    }
+
+    function exportJson() {
+      if (!lastItems.length) { showError('Nao ha registros carregados para exportar.'); return; }
+      const blob = new Blob([JSON.stringify(lastItems, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `mini-soc-evidencias-${new Date().toISOString().slice(0,19).replace(/:/g,'-')}.json`;
+      a.click();
+    }
+
+    setInterval(() => {
+      if (sessionStorage.getItem('soc_token')) loadDashboard();
+    }, 10000);
+
+    if (saved) loadDashboard();
+  </script>
+</body>
+</html>
+"""
+
+
+@app.get("/dashboard", response_class=HTMLResponse, include_in_schema=False)
+def dashboard_page() -> HTMLResponse:
+    return HTMLResponse(content=DASHBOARD_HTML)

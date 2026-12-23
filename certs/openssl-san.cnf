@@ -1,0 +1,22 @@
+[req]
+default_bits       = 2048
+prompt             = no
+default_md         = sha256
+req_extensions     = req_ext
+distinguished_name = dn
+
+[dn]
+C  = BR
+ST = SP
+L  = SaoPaulo
+O  = ProjetoHorizonte
+OU = MiniSOC
+CN = soc-ubuntu.horizonte.local
+
+[req_ext]
+subjectAltName = @alt_names
+
+[alt_names]
+DNS.1 = soc-ubuntu.horizonte.local
+IP.1  = 10.10.10.20
+IP.2  = 192.168.10.253
